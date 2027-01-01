@@ -164,6 +164,24 @@ class CloudTest(unittest.TestCase):
         self.assertEqual(self.srv.limit(), 5)
         self.assertEqual(path.stat().st_mode & 0o777, 0o600)
 
+    def test_allowed_network(self):
+        path = self.root.parent / "config.json"
+        server.save_config(path, server.make_config(self.root, PASSWORD, 100))
+        self.srv.config_path = path
+        ip = server.ipaddress.ip_address
+        run = lambda *a: server.allow_command(mock.Mock(config=path, network=a[0], remove=len(a) > 1))
+        self.assertFalse(self.srv.allowed(ip("192.167.45.9")))
+        with mock.patch("builtins.print"):
+            run("192.167.45.117/24")
+            self.assertTrue(self.srv.allowed(ip("192.167.45.9")))
+            self.assertFalse(self.srv.allowed(ip("192.167.46.9")))
+            self.assertFalse(self.srv.allowed(ip("8.8.8.8")))
+            run("192.167.45.0/24", "remove")
+        self.assertFalse(self.srv.allowed(ip("192.167.45.9")))
+        for bad in ("0.0.0.0/0", "abc"):
+            with self.assertRaises(SystemExit):
+                run(bad)
+
     def test_folder_upload_and_zip(self):
         url = "/api/upload?path=&name=f.txt&sub="
         self.assertEqual(self.req("PUT", url + quote("여행/1일차"), b"hello")[0], 201)

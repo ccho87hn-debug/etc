@@ -458,7 +458,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def route(self):
         ip = ipaddress.ip_address(self.client_address[0])
-        if not ip.is_private:  # 공유기 포트가 실수로 열려도 바깥 접속은 거절
+        if not ip.is_private and not self.server.allowed(ip):  # 공유기 포트가 실수로 열려도 바깥 접속은 거절
             raise ApiError(403, "집 안에서만 접속할 수 있어")
         url = urlsplit(self.path)
         params = parse_qs(url.query, keep_blank_values=True)
@@ -586,17 +586,25 @@ class Server(ThreadingHTTPServer):
     def __init__(self, address, config, config_path=None):
         self.config_path = config_path
         self.limit_cache = (None, config["limit"])
+        self.allow = config.get("allow", [])
         self.store = Store(config["data"], self.limit)
         self.auth = Auth(config)
         super().__init__(address, Handler)
 
+    def allowed(self, ip):
+        """사설 주소가 아니지만 allow 명령으로 직접 허용한 네트워크인지 확인한다."""
+        self.limit()  # 설정 파일이 바뀌었으면 다시 읽는다
+        return any(ip in ipaddress.ip_network(net) for net in self.allow)
+
     def limit(self):
-        """limit 명령으로 바꾼 값이 재시작 없이 반영되도록 설정 파일이 바뀌면 다시 읽는다."""
+        """limit, allow 명령으로 바꾼 값이 재시작 없이 반영되도록 설정 파일이 바뀌면 다시 읽는다."""
         if self.config_path:
             try:
                 changed = os.stat(self.config_path).st_mtime_ns
                 if changed != self.limit_cache[0]:
-                    self.limit_cache = (changed, json.loads(Path(self.config_path).read_text())["limit"])
+                    config = json.loads(Path(self.config_path).read_text())
+                    self.limit_cache = (changed, config["limit"])
+                    self.allow = config.get("allow", [])
             except (OSError, ValueError, KeyError):
                 pass
         return self.limit_cache[1]
@@ -640,7 +648,12 @@ def setup(args):
             sys.exit("용량을 정하지 않아서 멈췄어")
         except ValueError as e:
             print(e)
-    save_config(args.config, make_config(data, password, limit))
+    config = make_config(data, password, limit)
+    try:  # 다시 설치해도 허용한 네트워크는 유지한다
+        config["allow"] = json.loads(Path(args.config).read_text()).get("allow", [])
+    except (OSError, ValueError):
+        pass
+    save_config(args.config, config)
     print(f"설정 완료. 저장 폴더: {data}, 한도: {floor_gb(limit)} GB")
 
 
@@ -673,6 +686,25 @@ def limit_command(args):
         print("이미 한도를 넘었어. 있는 파일은 그대로 두고 새 업로드만 막아.")
 
 
+def allow_command(args):
+    config = load_config(args.config)
+    nets = config.get("allow", [])
+    if args.network:
+        try:
+            net = ipaddress.ip_network(args.network, strict=False)
+        except ValueError:
+            sys.exit("주소 형식이 이상해. 예: 192.167.45.0/24")
+        if net.prefixlen < 8:
+            sys.exit("범위가 너무 넓어")
+        if args.remove:
+            nets = [n for n in nets if n != str(net)]
+        elif str(net) not in nets:
+            nets.append(str(net))
+        config["allow"] = nets
+        save_config(args.config, config)
+    print("추가로 허용한 네트워크: " + (", ".join(nets) or "없음"))
+
+
 def run(args):
     server = Server((args.host, args.port), load_config(args.config), args.config)
     if server.store.ready():
@@ -703,6 +735,10 @@ def main():
     p = sub.add_parser("limit", help="용량 한도 보기/바꾸기")
     p.add_argument("gb", nargs="?", help="새 한도(GB)")
     p.set_defaults(func=limit_command)
+    p = sub.add_parser("allow", help="집 네트워크가 사설 주소가 아닐 때 직접 허용")
+    p.add_argument("network", nargs="?", help="예: 192.167.45.0/24")
+    p.add_argument("--remove", action="store_true", help="허용 취소")
+    p.set_defaults(func=allow_command)
     p = sub.add_parser("run", help="서버 실행")
     p.add_argument("--host", default="0.0.0.0")
     p.add_argument("--port", type=int, default=8080)

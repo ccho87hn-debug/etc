@@ -25,6 +25,10 @@ install -d -o "$RUN_USER" -m 700 /etc/pi-cloud
 [ -d "$DATA" ] || install -d -o "$RUN_USER" -m 700 "$DATA"
 sudo -u "$RUN_USER" python3 /opt/pi-cloud/server.py --config /etc/pi-cloud/config.json setup --data "$DATA"
 
+# 포트를 바꿔 쓰고 있었다면 그대로 유지한다
+PORT=$(sed -n 's/^ExecStart=.*--port \([0-9]\+\).*/\1/p' /etc/systemd/system/pi-cloud.service 2>/dev/null || true)
+PORT=${PORT:-8080}
+
 cat > /etc/systemd/system/pi-cloud.service <<UNIT
 [Unit]
 Description=Pi Cloud
@@ -32,7 +36,7 @@ After=network.target
 
 [Service]
 User=$RUN_USER
-ExecStart=/usr/bin/python3 /opt/pi-cloud/server.py --config /etc/pi-cloud/config.json run --port 8080
+ExecStart=/usr/bin/python3 /opt/pi-cloud/server.py --config /etc/pi-cloud/config.json run --port $PORT
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=yes
@@ -51,5 +55,5 @@ systemctl daemon-reload
 systemctl enable pi-cloud
 systemctl restart pi-cloud
 echo "끝! 같은 와이파이에 연결된 노트북 브라우저로 접속해봐:"
-echo "  http://$(hostname).local:8080"
-for ip in $(hostname -I); do [[ $ip == *:* ]] || echo "  http://$ip:8080"; done
+echo "  http://$(hostname).local:$PORT"
+for ip in $(hostname -I); do [[ $ip == *:* ]] || echo "  http://$ip:$PORT"; done

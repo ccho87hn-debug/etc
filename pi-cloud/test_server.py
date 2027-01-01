@@ -1,9 +1,11 @@
 import http.client
+import io
 import json
 import os
 import tempfile
 import threading
 import unittest
+import zipfile
 from unittest import mock
 from urllib.parse import quote
 
@@ -18,7 +20,7 @@ class CloudTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = server.Path(tmp.name).resolve() / "data"
         (self.root / server.MARKER).mkdir(parents=True)
-        self.srv = server.Server(("127.0.0.1", 0), server.make_config(self.root, PASSWORD))
+        self.srv = server.Server(("127.0.0.1", 0), server.make_config(self.root, PASSWORD, server.GB))
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
         self.addCleanup(self.srv.server_close)
         self.addCleanup(self.srv.shutdown)
@@ -124,6 +126,57 @@ class CloudTest(unittest.TestCase):
         (self.root / server.MARKER).rmdir()
         self.assertEqual(self.put("a")[0], 503)
         self.assertEqual(self.names_on_disk(), [])
+
+    def test_over_limit_blocks_uploads_but_keeps_files(self):
+        self.srv.limit_cache = (None, 100)
+        self.assertEqual(self.put("a", b"x" * 60)[0], 201)
+        self.assertEqual(self.req("GET", "/api/check?size=41")[0], 507)
+        self.assertEqual(self.put("b", b"x" * 41)[0], 507)
+        self.assertEqual(self.put("b", b"x" * 40)[0], 201)
+        self.srv.limit_cache = (None, 10)  # 한도를 이미 쓴 양보다 낮춰도 파일은 그대로
+        self.srv.store.rescan()
+        self.assertEqual(self.put("c", b"x")[0], 507)
+        self.assertEqual(self.names_on_disk(), ["a", "b"])
+        self.assertEqual((self.root / "a").stat().st_size, 60)
+        self.assertEqual(self.req("GET", "/api/file?path=a")[0], 200)
+        self.post("delete", path="a")
+        self.assertEqual(json.loads(self.req("GET", "/api/list")[2])["usage"], {"used": 40, "limit": 10})
+        self.assertEqual(self.srv.store.pending, 0)
+
+    def test_limit_is_at_most_85_percent_of_free(self):
+        (self.root / "a").write_bytes(b"x" * 100)
+        with mock.patch.object(server.shutil, "disk_usage", return_value=mock.Mock(free=1000 * server.GB)):
+            most = server.max_limit(self.root)
+        self.assertEqual(most, 850 * server.GB + 100)
+        self.assertEqual(server.parse_limit("", most), most)
+        self.assertEqual(server.parse_limit("200 GB", most), 200 * server.GB)
+        for bad in ("851", "0", "-1", "abc", "nan", "inf"):
+            with self.assertRaises(ValueError, msg=bad):
+                server.parse_limit(bad, most)
+
+    def test_limit_change_applies_without_restart(self):
+        path = self.root.parent / "config.json"
+        config = server.make_config(self.root, PASSWORD, 100)
+        server.save_config(path, config)
+        self.srv.config_path = path
+        self.assertEqual(self.srv.limit(), 100)
+        server.save_config(path, {**config, "limit": 5})
+        self.assertEqual(self.srv.limit(), 5)
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+
+    def test_folder_upload_and_zip(self):
+        url = "/api/upload?path=&name=f.txt&sub="
+        self.assertEqual(self.req("PUT", url + quote("여행/1일차"), b"hello")[0], 201)
+        self.assertEqual(self.req("PUT", url + quote("../x"), b"hello")[0], 400)
+        self.put("g.bin", b"y" * 3000000)
+        status, _, body = self.req("GET", "/api/zip?path=" + quote("여행") + "&path=g.bin")
+        self.assertEqual(status, 200)
+        with zipfile.ZipFile(io.BytesIO(body)) as z:
+            self.assertIsNone(z.testzip())
+            self.assertEqual(z.namelist(), ["여행/", "여행/1일차/", "여행/1일차/f.txt", "g.bin"])
+            self.assertEqual(z.read("여행/1일차/f.txt"), b"hello")
+        self.assertEqual(self.req("GET", "/api/zip")[0], 400)
+        self.assertEqual(self.req("GET", "/api/zip?path=..")[0], 400)
 
 
 if __name__ == "__main__":

@@ -2,9 +2,8 @@
 <html lang="ko">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<meta name="apple-mobile-web-app-capable" content="yes">
 <title>우리집 클라우드</title>
 <link rel="icon" href="/icon.svg">
 <link rel="manifest" href="/manifest.json">
@@ -13,7 +12,7 @@
 </head>
 <body>
 <form id="login" hidden>
-  <img src="/icon.svg" alt="" width="56" height="56">
+  <img src="/icon.svg" alt="" width="52" height="52">
   <h1>우리집 클라우드</h1>
   <input type="text" name="username" value="home" autocomplete="username" hidden>
   <label for="password">비밀번호</label>
@@ -23,25 +22,49 @@
 </form>
 
 <div id="app" hidden>
-  <header>
-    <strong>우리집 클라우드</strong>
-    <input id="search" type="search" placeholder="전체 파일 검색" aria-label="전체 파일 검색">
-    <button id="logout">로그아웃</button>
-  </header>
-  <main>
-    <div class="bar">
-      <nav id="crumbs" aria-label="현재 위치"></nav>
-      <div class="actions">
-        <button id="new-folder">새 폴더</button>
-        <button id="pick" class="primary">업로드</button>
-        <input id="files" type="file" multiple hidden>
-      </div>
+  <aside>
+    <div class="brand"><img src="/icon.svg" alt="" width="28" height="28"><strong>우리집 클라우드</strong></div>
+    <button id="pick" class="primary">파일 업로드</button>
+    <button id="pick-folder">폴더 업로드</button>
+    <button id="new-folder">새 폴더</button>
+    <input id="files" type="file" multiple hidden>
+    <input id="folder-files" type="file" webkitdirectory hidden>
+    <div class="storage">
+      <span>사용 중인 용량</span>
+      <meter id="meter" min="0" max="1" high="0.9" optimum="0" aria-label="사용 중인 용량"></meter>
+      <strong id="usage"></strong>
+      <p id="full" hidden>한도를 다 썼어. 있는 파일은 그대로 있고, 새 업로드만 막혀.</p>
     </div>
-    <ul id="uploads" aria-live="polite"></ul>
-    <ul id="list"></ul>
+    <button id="logout" class="quiet">로그아웃</button>
+  </aside>
+  <main>
+    <div class="top">
+      <nav id="crumbs" aria-label="현재 위치"></nav>
+      <input id="search" type="search" placeholder="전체 파일 검색" aria-label="전체 파일 검색">
+    </div>
+    <div id="selection">
+      <span id="count" aria-live="polite"></span>
+      <button id="sel-download">다운로드</button>
+      <button id="sel-rename">이름 바꾸기</button>
+      <button id="sel-delete">삭제</button>
+    </div>
+    <table>
+      <thead><tr>
+        <th class="check"><input id="all" type="checkbox" aria-label="모두 선택"></th>
+        <th><button data-sort="name">이름</button></th>
+        <th class="num"><button data-sort="size">크기</button></th>
+        <th class="date"><button data-sort="mtime">수정한 날짜</button></th>
+      </tr></thead>
+      <tbody id="list"></tbody>
+    </table>
     <p id="empty" hidden></p>
   </main>
-  <footer><meter id="meter" min="0" max="1" aria-label="사용한 용량"></meter><span id="usage"></span></footer>
+  <section id="uploads" aria-label="업로드" hidden>
+    <div class="uploads-head"><strong id="uploads-title"></strong><button id="uploads-close" class="quiet">닫기</button></div>
+    <progress id="uploads-bar" max="1" value="0"></progress>
+    <p id="uploads-now"></p>
+    <ul id="uploads-errors"></ul>
+  </section>
   <div id="drop" hidden>여기에 놓으면 업로드돼</div>
 </div>
 

@@ -2,6 +2,7 @@
 """집 안에서만 쓰는 개인 파일 저장소. Python 표준 라이브러리만 사용한다.
 
   python3 server.py setup --data /mnt/ssd/cloud   # 저장 폴더와 비밀번호 설정
+  python3 server.py limit 200                     # 용량 한도를 200GB로 변경
   python3 server.py run                           # 서버 실행
 """
 import argparse
@@ -15,10 +16,12 @@ import os
 import re
 import secrets
 import shutil
+import stat
 import sys
 import threading
 import time
 import unicodedata
+import zipfile
 from http import HTTPStatus
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -39,6 +42,9 @@ SESSION_SECONDS = 30 * 24 * 3600
 CHUNK = 1024 * 1024
 RESERVE = 200 * 1024 * 1024  # 디스크를 끝까지 채우지 않도록 남겨두는 공간
 MAX_RESULTS = 300
+GB = 1024**3
+MAX_SHARE = 0.85  # 한도는 남은 공간의 85%까지만 정할 수 있다
+RESCAN_SECONDS = 600
 MAX_FAILS, BLOCK_SECONDS = 5, 60
 INLINE = re.compile(r"(image/(?!svg)|video/|audio/|application/pdf$)")
 mimetypes.add_type("image/heic", ".heic")
@@ -56,14 +62,58 @@ def hash_password(password, salt):
     return hashlib.scrypt(password.encode(), salt=salt, n=2**14, r=8, p=1)
 
 
-def make_config(data, password):
+def make_config(data, password, limit):
     salt = secrets.token_bytes(16)
     return {
         "data": str(data),
+        "limit": limit,  # 바이트
         "salt": salt.hex(),
         "password": hash_password(password, salt).hex(),
         "secret": secrets.token_hex(32),  # 비밀번호를 바꾸면 기존 로그인도 풀린다
     }
+
+
+def save_config(path, config):
+    """임시 파일에 쓴 뒤 바꿔치기해서, 도중에 꺼져도 설정이 깨지지 않게 한다."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".new")
+    tmp.unlink(missing_ok=True)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with open(fd, "w") as f:
+        json.dump(config, f)
+        f.flush()
+        os.fsync(f.fileno())
+    if os.geteuid() == 0 and path.exists():  # root로 바꿔도 서버 계정이 읽을 수 있게
+        st = path.stat()
+        os.chown(tmp, st.st_uid, st.st_gid)
+    os.replace(tmp, path)
+
+
+def tree_size(path):
+    """파일 크기의 합. 심볼릭 링크와 내부용 폴더는 세지 않는다."""
+    path = Path(path)
+    if path.is_symlink() or not path.exists():
+        return 0
+    if path.is_file():
+        return path.stat().st_size
+    total = 0
+    for base, dirs, files in os.walk(path):
+        if MARKER in dirs:
+            dirs.remove(MARKER)
+        for name in files:
+            try:
+                st = os.lstat(os.path.join(base, name))
+            except OSError:
+                continue
+            if stat.S_ISREG(st.st_mode):
+                total += st.st_size
+    return total
+
+
+def max_limit(data):
+    """이미 저장한 양 + 지금 남은 공간의 85%."""
+    return tree_size(data) + int(shutil.disk_usage(data).free * MAX_SHARE)
 
 
 def clean_name(name):
@@ -78,10 +128,31 @@ def clean_name(name):
 
 
 class Store:
-    def __init__(self, root):
+    def __init__(self, root, limit):
         self.root = Path(root).resolve()
         self.tmp = self.root / MARKER
+        self.limit = limit  # 현재 한도(바이트)를 돌려주는 함수
         self.lock = threading.Lock()
+        self.used = 0
+        self.pending = 0  # 지금 업로드 중인 파일들의 크기
+        self.changes = 0
+        self.rescan()
+
+    def rescan(self):
+        """파이에서 파일을 직접 넣거나 뺀 것도 반영되도록 사용량을 다시 센다."""
+        before = self.changes
+        used = tree_size(self.root)
+        with self.lock:
+            if before == self.changes:  # 세는 동안 바뀌었으면 다음번에 반영
+                self.used = used
+
+    def check_space(self, length):
+        if self.used + self.pending + length > self.limit():
+            left = max(0, self.limit() - self.used - self.pending)
+            shown = f"{left / GB:.1f} GB" if left >= GB else f"{left // 1024**2} MB"
+            raise ApiError(507, f"용량 한도를 넘어서 올릴 수 없어 (남은 한도 {shown})")
+        if length + self.pending > shutil.disk_usage(self.root).free - RESERVE:
+            raise ApiError(507, "라즈베리파이 저장 장치에 남은 공간이 부족해")
 
     def ready(self):
         return self.tmp.is_dir()
@@ -152,13 +223,26 @@ class Store:
         return found[:MAX_RESULTS]
 
     def usage(self):
-        u = shutil.disk_usage(self.root)
-        return {"total": u.total, "free": u.free}
+        return {"used": self.used, "limit": self.limit()}
 
-    def upload(self, rel, name, stream, length):
-        folder, name = self.folder(rel), clean_name(name)
-        if length > shutil.disk_usage(self.root).free - RESERVE:
-            raise ApiError(507, "저장 공간이 부족해")
+    def subfolder(self, rel, sub):
+        """폴더째 올릴 때 필요한 하위 폴더를 만든다."""
+        path = self.folder(rel)
+        for part in [clean_name(p) for p in sub.split("/") if p]:
+            path /= part
+            if not os.path.lexists(path):
+                path.mkdir()
+            if path.is_symlink() or not path.is_dir():
+                raise ApiError(409, f"{part}: 같은 이름의 파일이 있어")
+        return path
+
+    def upload(self, rel, name, stream, length, sub=""):
+        name = clean_name(name)
+        self.folder(rel)
+        # 한도를 넘으면 새 파일만 거절한다. 이미 있는 파일은 절대 지우지 않는다.
+        with self.lock:
+            self.check_space(length)
+            self.pending += length
         tmp = self.tmp / (secrets.token_hex(12) + ".part")
         try:
             with open(tmp, "xb") as f:
@@ -172,14 +256,18 @@ class Store:
                 f.flush()
                 os.fsync(f.fileno())
             with self.lock:
-                self.folder(rel)
+                folder = self.subfolder(rel, sub)
                 dest, n = folder / name, 1
                 while os.path.lexists(dest):  # 같은 이름은 덮어쓰지 않고 번호를 붙인다
                     dest = folder / f"{Path(name).stem} ({n}){Path(name).suffix}"
                     n += 1
                 os.rename(tmp, dest)
+                self.used += length
+                self.changes += 1
             return dest.name
         finally:
+            with self.lock:
+                self.pending -= length
             tmp.unlink(missing_ok=True)
 
     def mkdir(self, rel, name):
@@ -203,7 +291,41 @@ class Store:
     def delete(self, rel):
         with self.lock:
             path = self.resolve(rel, allow_root=False)
-            shutil.rmtree(path) if path.is_dir() else path.unlink()
+            size = tree_size(path)
+            try:
+                shutil.rmtree(path) if path.is_dir() else path.unlink()
+            finally:
+                self.used = max(0, self.used - size + tree_size(path))
+                self.changes += 1
+
+    def zip_items(self, rels):
+        """압축할 (실제 경로, 압축 안의 이름) 목록."""
+        for rel in rels:
+            top = self.resolve(rel, allow_root=False)
+            if top.is_file():
+                yield top, top.name
+                continue
+            yield top, top.name + "/"
+            for base, dirs, files in os.walk(top):
+                for name in sorted(dirs) + sorted(files):
+                    path = Path(base, name)
+                    if not path.is_symlink() and (path.is_dir() or path.is_file()):
+                        yield path, str(path.relative_to(top.parent)) + ("/" if path.is_dir() else "")
+
+
+class ChunkedWriter:
+    """크기를 미리 알 수 없는 응답을 HTTP chunked 형식으로 내보낸다."""
+
+    def __init__(self, out):
+        self.out = out
+
+    def write(self, data):
+        if data:
+            self.out.write(b"%x\r\n" % len(data) + bytes(data) + b"\r\n")
+        return len(data)
+
+    def flush(self):
+        pass
 
 
 class Auth:
@@ -261,6 +383,7 @@ class Handler(BaseHTTPRequestHandler):
     server_version = "pi-cloud"
     sys_version = ""
     timeout = 60
+    disable_nagle_algorithm = True  # 작은 파일을 많이 올릴 때 응답이 40ms씩 늦어지는 것을 막는다
 
     def log_message(self, fmt, *args):
         if not str(args[1] if len(args) > 1 else "").startswith(("2", "3")):
@@ -338,7 +461,8 @@ class Handler(BaseHTTPRequestHandler):
         if not ip.is_private:  # 공유기 포트가 실수로 열려도 바깥 접속은 거절
             raise ApiError(403, "집 안에서만 접속할 수 있어")
         url = urlsplit(self.path)
-        query = {k: v[0] for k, v in parse_qs(url.query, keep_blank_values=True).items()}
+        params = parse_qs(url.query, keep_blank_values=True)
+        query = {k: v[0] for k, v in params.items()}
         path, store = url.path, self.server.store
         read = self.command in ("GET", "HEAD")
 
@@ -368,8 +492,17 @@ class Handler(BaseHTTPRequestHandler):
             return self.json({"items": store.search(query.get("q", "")), "usage": store.usage()})
         if read and path == "/api/file":
             return self.send_file(store.resolve(query.get("path", "")), "download" in query)
+        if self.command == "GET" and path == "/api/zip":
+            return self.send_zip(params.get("path", []))
+        if read and path == "/api/check":  # 큰 파일을 보내기 전에 들어갈 자리가 있는지 확인
+            length = query.get("size", "")
+            if not (length.isascii() and length.isdigit()):
+                raise ApiError(400, "잘못된 요청이야")
+            store.check_space(int(length))
+            return self.json({"ok": True})
         if self.command == "PUT" and path == "/api/upload":
-            name = store.upload(query.get("path", ""), query.get("name", ""), self.rfile, self.length())
+            name = store.upload(query.get("path", ""), query.get("name", ""), self.rfile,
+                                self.length(), query.get("sub", ""))
             return self.json({"name": name}, 201)
         if self.command == "POST" and path in ("/api/mkdir", "/api/rename", "/api/delete"):
             data = self.body()
@@ -385,6 +518,29 @@ class Handler(BaseHTTPRequestHandler):
     @staticmethod
     def cookie(value, age):
         return f"session={value}; Path=/; Max-Age={age}; HttpOnly; SameSite=Strict"
+
+    def send_zip(self, rels):
+        items = list(self.server.store.zip_items(rels))
+        if not items:
+            raise ApiError(400, "고른 파일이 없어")
+        name = (items[0][0].name if len(rels) == 1 else "클라우드 파일") + ".zip"
+        self.send_response(200)
+        self.send_header("Content-Type", "application/zip")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{quote(name, safe='')}")
+        self.end_headers()
+        self.streaming = True  # 도중에 실패하면 끝 표시 없이 끊겨서 브라우저가 실패로 처리한다
+        with zipfile.ZipFile(ChunkedWriter(self.wfile), "w", strict_timestamps=False) as z:
+            for path, arcname in items:
+                info = zipfile.ZipInfo.from_file(path, arcname, strict_timestamps=False)
+                if path.is_dir():
+                    z.writestr(info, b"")
+                    continue
+                with open(path, "rb") as src, z.open(info, "w", force_zip64=True) as dst:
+                    shutil.copyfileobj(src, dst, CHUNK)
+        self.wfile.write(b"0\r\n\r\n")
+        self.streaming = False
 
     def send_file(self, path, download):
         if not path.is_file():
@@ -427,10 +583,43 @@ class Handler(BaseHTTPRequestHandler):
 class Server(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, address, config):
-        self.store = Store(config["data"])
+    def __init__(self, address, config, config_path=None):
+        self.config_path = config_path
+        self.limit_cache = (None, config["limit"])
+        self.store = Store(config["data"], self.limit)
         self.auth = Auth(config)
         super().__init__(address, Handler)
+
+    def limit(self):
+        """limit 명령으로 바꾼 값이 재시작 없이 반영되도록 설정 파일이 바뀌면 다시 읽는다."""
+        if self.config_path:
+            try:
+                changed = os.stat(self.config_path).st_mtime_ns
+                if changed != self.limit_cache[0]:
+                    self.limit_cache = (changed, json.loads(Path(self.config_path).read_text())["limit"])
+            except (OSError, ValueError, KeyError):
+                pass
+        return self.limit_cache[1]
+
+
+def parse_limit(text, most):
+    """GB 단위 입력을 바이트로. 비어 있으면 최대치."""
+    text = text.strip().upper().removesuffix("GB").strip()
+    if not text:
+        return most
+    try:
+        value = int(float(text) * GB)
+    except (ValueError, OverflowError):
+        raise ValueError("숫자로 적어줘. 예: 200")
+    if value <= 0:
+        raise ValueError("0보다 커야 해")
+    if value > most:
+        raise ValueError(f"최대 {floor_gb(most)} GB까지만 정할 수 있어 (남은 공간의 85%)")
+    return value
+
+
+def floor_gb(n):
+    return f"{int(n / GB * 10) / 10:.1f}"
 
 
 def setup(args):
@@ -441,24 +630,62 @@ def setup(args):
     if getpass.getpass("한 번 더: ") != password:
         sys.exit("두 비밀번호가 달라")
     (data / MARKER).mkdir(parents=True, exist_ok=True)
-    config = Path(args.config)
-    config.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(config, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with open(fd, "w") as f:
-        json.dump(make_config(data, password), f)
-    print(f"설정 완료. 저장 폴더: {data}")
+    most = max_limit(data)
+    print(f"남은 공간: {floor_gb(shutil.disk_usage(data).free)} GB")
+    while True:
+        try:
+            limit = parse_limit(input(f"몇 GB까지 쓸까? (최대 {floor_gb(most)}, 그냥 Enter면 최대): "), most)
+            break
+        except EOFError:
+            sys.exit("용량을 정하지 않아서 멈췄어")
+        except ValueError as e:
+            print(e)
+    save_config(args.config, make_config(data, password, limit))
+    print(f"설정 완료. 저장 폴더: {data}, 한도: {floor_gb(limit)} GB")
+
+
+def load_config(path):
+    try:
+        config = json.loads(Path(path).read_text())
+    except FileNotFoundError:
+        sys.exit("먼저 setup을 실행해줘")
+    except PermissionError:
+        sys.exit("설정을 읽을 권한이 없어. 설치한 계정으로 실행해줘")
+    if "limit" not in config:
+        sys.exit("용량 한도가 없는 예전 설정이야. 설치 명령을 다시 실행해줘")
+    return config
+
+
+def limit_command(args):
+    config = load_config(args.config)
+    data = Path(config["data"])
+    if not (data / MARKER).is_dir():
+        sys.exit("저장 장치가 연결되지 않았어. SSD를 확인해줘")
+    used, most = tree_size(data), max_limit(data)
+    if args.gb is not None:
+        try:
+            config["limit"] = parse_limit(args.gb, most)
+        except ValueError as e:
+            sys.exit(str(e))
+        save_config(args.config, config)
+    print(f"한도 {floor_gb(config['limit'])} GB, 사용 중 {floor_gb(used)} GB, 정할 수 있는 최대 {floor_gb(most)} GB")
+    if used > config["limit"]:
+        print("이미 한도를 넘었어. 있는 파일은 그대로 두고 새 업로드만 막아.")
 
 
 def run(args):
-    try:
-        config = json.loads(Path(args.config).read_text())
-    except FileNotFoundError:
-        sys.exit("먼저 setup을 실행해줘")
-    server = Server((args.host, args.port), config)
+    server = Server((args.host, args.port), load_config(args.config), args.config)
     if server.store.ready():
         server.store.clean_tmp()
     else:
         print("경고: 저장 폴더가 없어. SSD 연결을 확인해줘", file=sys.stderr)
+
+    def rescan_forever():
+        while True:
+            time.sleep(RESCAN_SECONDS)
+            server.store.rescan()
+
+    threading.Thread(target=rescan_forever, daemon=True).start()
     print(f"실행 중: http://{args.host}:{args.port}", flush=True)
     try:
         server.serve_forever()
@@ -470,10 +697,13 @@ def main():
     parser = argparse.ArgumentParser(description="집 안에서만 쓰는 개인 파일 저장소")
     parser.add_argument("--config", default=str(HERE / "config.json"))
     sub = parser.add_subparsers(required=True)
-    p = sub.add_parser("setup")
+    p = sub.add_parser("setup", help="저장 폴더, 비밀번호, 용량 한도 설정")
     p.add_argument("--data", required=True)
     p.set_defaults(func=setup)
-    p = sub.add_parser("run")
+    p = sub.add_parser("limit", help="용량 한도 보기/바꾸기")
+    p.add_argument("gb", nargs="?", help="새 한도(GB)")
+    p.set_defaults(func=limit_command)
+    p = sub.add_parser("run", help="서버 실행")
     p.add_argument("--host", default="0.0.0.0")
     p.add_argument("--port", type=int, default=8080)
     p.set_defaults(func=run)

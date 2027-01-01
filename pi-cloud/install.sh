@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 사용법: sudo bash install.sh /mnt/ssd/cloud
-# 다시 실행하면 앱이 업데이트되고 비밀번호를 새로 정한다. 저장한 파일은 그대로 남는다.
+# 다시 실행하면 앱이 업데이트되고 비밀번호와 용량 한도를 새로 정한다. 저장한 파일은 그대로 남는다.
 set -euo pipefail
 
 [ "$(id -u)" = 0 ] || { echo "sudo로 실행해줘"; exit 1; }
@@ -42,9 +42,14 @@ PrivateTmp=yes
 [Install]
 WantedBy=multi-user.target
 UNIT
+cat > /usr/local/bin/pi-cloud <<'CMD'
+#!/bin/sh
+exec /usr/bin/python3 /opt/pi-cloud/server.py --config /etc/pi-cloud/config.json "$@"
+CMD
+chmod 755 /usr/local/bin/pi-cloud
 systemctl daemon-reload
 systemctl enable pi-cloud
 systemctl restart pi-cloud
-echo "끝! 같은 와이파이에서 접속해봐:"
+echo "끝! 같은 와이파이에 연결된 노트북 브라우저로 접속해봐:"
 echo "  http://$(hostname).local:8080"
 for ip in $(hostname -I); do [[ $ip == *:* ]] || echo "  http://$ip:8080"; done

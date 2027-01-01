@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>우리집 클라우드</title>
+<link rel="icon" href="/icon.svg">
+<link rel="manifest" href="/manifest.json">
+<link rel="stylesheet" href="/style.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<form id="login" hidden>
+  <img src="/icon.svg" alt="" width="56" height="56">
+  <h1>우리집 클라우드</h1>
+  <input type="text" name="username" value="home" autocomplete="username" hidden>
+  <label for="password">비밀번호</label>
+  <input id="password" type="password" autocomplete="current-password" required>
+  <button class="primary">로그인</button>
+  <p id="login-error" role="alert"></p>
+</form>
+
+<div id="app" hidden>
+  <header>
+    <strong>우리집 클라우드</strong>
+    <input id="search" type="search" placeholder="전체 파일 검색" aria-label="전체 파일 검색">
+    <button id="logout">로그아웃</button>
+  </header>
+  <main>
+    <div class="bar">
+      <nav id="crumbs" aria-label="현재 위치"></nav>
+      <div class="actions">
+        <button id="new-folder">새 폴더</button>
+        <button id="pick" class="primary">업로드</button>
+        <input id="files" type="file" multiple hidden>
+      </div>
+    </div>
+    <ul id="uploads" aria-live="polite"></ul>
+    <ul id="list"></ul>
+    <p id="empty" hidden></p>
+  </main>
+  <footer><meter id="meter" min="0" max="1" aria-label="사용한 용량"></meter><span id="usage"></span></footer>
+  <div id="drop" hidden>여기에 놓으면 업로드돼</div>
+</div>
+
+<dialog id="viewer">
+  <div class="viewer-bar"><span id="viewer-name"></span><a id="viewer-download">다운로드</a><button id="viewer-close">닫기</button></div>
+  <div id="viewer-body"></div>
+</dialog>
+
+<dialog id="ask">
+  <form method="dialog">
+    <p id="ask-text"></p>
+    <input id="ask-input" aria-labelledby="ask-text" autocomplete="off">
+    <div class="actions"><button type="button" id="ask-cancel">취소</button><button id="ask-ok" class="primary" value="ok">확인</button></div>
+  </form>
+</dialog>
+<div id="toast" role="status"></div>
+</body>
+</html>

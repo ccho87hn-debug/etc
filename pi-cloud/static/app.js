@@ -216,16 +216,18 @@ function readHash() {
 }
 
 // 업로드: { file, sub(하위 폴더), folder(올릴 위치) }를 하나씩 차례로 보낸다
-const up = { queue: [], busy: false, total: 0, done: 0, failed: 0, bytes: 0, sent: 0 };
+const up = { queue: [], busy: false, total: 0, done: 0, failed: 0, bytes: 0, sent: 0, cancelled: false, xhr: null };
 
 async function send(job, onProgress) {
   await api(`/api/check?size=${job.file.size}`);
+  if (up.cancelled) return;
   const query = new URLSearchParams({ path: job.folder, sub: job.sub, name: job.file.name });
   await new Promise((done, fail) => {
-    const xhr = new XMLHttpRequest();
+    const xhr = up.xhr = new XMLHttpRequest();
     xhr.open("PUT", `/api/upload?${query}`);
     xhr.setRequestHeader("X-Pi-Cloud", "1");
     xhr.upload.onprogress = e => onProgress(e.loaded);
+    xhr.onabort = () => fail(new Error("취소됨"));
     xhr.onerror = () => fail(new Error("연결이 끊겼어"));
     xhr.onload = () => {
       if (xhr.status === 201) return done();
@@ -240,8 +242,10 @@ async function send(job, onProgress) {
 function showUploads(loaded = 0) {
   $("uploads").hidden = false;
   $("uploads-close").hidden = up.busy;
+  $("uploads-cancel").hidden = !up.busy;
   $("uploads-bar").value = up.bytes ? (up.sent + loaded) / up.bytes : 1;
   $("uploads-title").textContent = up.busy ? `업로드 중 ${up.done + up.failed + 1} / ${up.total}`
+    : up.cancelled ? `업로드 취소됨 (${up.done}개는 이미 올라감)`
     : up.failed ? `${up.done}개 완료, ${up.failed}개 실패` : `${up.done}개 업로드 완료`;
 }
 
@@ -249,7 +253,7 @@ async function upload(jobs) {
   jobs = jobs.filter(j => !JUNK.has(j.file.name)).map(j => ({ ...j, folder: cwd }));
   if (!jobs.length) return;
   if (!up.busy) {
-    Object.assign(up, { total: 0, done: 0, failed: 0, bytes: 0, sent: 0 });
+    Object.assign(up, { total: 0, done: 0, failed: 0, bytes: 0, sent: 0, cancelled: false });
     $("uploads-errors").replaceChildren();
   }
   up.queue.push(...jobs);
@@ -257,20 +261,25 @@ async function upload(jobs) {
   up.bytes += jobs.reduce((n, j) => n + j.file.size, 0);
   if (up.busy) return;
   up.busy = true;
-  while (up.queue.length) {
+  while (up.queue.length && !up.cancelled) {
     const job = up.queue.shift();
+    up.xhr = null;
     $("uploads-now").textContent = job.file.name;
     showUploads();
     try {
       await send(job, showUploads);
+      if (up.cancelled && up.xhr?.status !== 201) break;
       up.done++;
     } catch (e) {
+      if (up.cancelled) break;
       up.failed++;
       $("uploads-errors").append(el("li", { textContent: `${job.file.name}: ${e.message}` }));
     }
     up.sent += job.file.size;
   }
   up.busy = false;
+  up.queue = [];
+  up.xhr = null;
   $("uploads-now").textContent = "";
   showUploads();
   await load();
@@ -325,6 +334,10 @@ document.querySelectorAll("[data-sort]").forEach(b => { b.onclick = () => {
 $("sel-download").onclick = () => download(picked());
 $("sel-rename").onclick = renameSelected;
 $("sel-delete").onclick = deleteSelected;
+$("uploads-cancel").onclick = () => {
+  up.cancelled = true;
+  up.xhr?.abort();  // 올리던 파일의 조각은 서버가 지운다
+};
 $("uploads-close").onclick = () => { $("uploads").hidden = true; };
 $("ask-cancel").onclick = () => $("ask").close("");
 $("viewer-close").onclick = () => $("viewer").close();
